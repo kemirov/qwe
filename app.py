@@ -17,6 +17,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+import html as html_lib
+import secrets
+import string
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -53,6 +58,260 @@ class AuthorizationTooFreshError(Exception):
 
 class RotationRecoveryError(Exception):
     """Raised when a new authorization exists but local replacement needs recovery."""
+
+
+
+MAILTM_BASE_URL = "https://api.mail.tm"
+
+
+class MailTmClient:
+    """Client for Mail.tm API (https://docs.mail.tm/getting-started/authentication)."""
+
+    def __init__(self, base_url: str = MAILTM_BASE_URL, timeout: float = 15.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        token: str | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}{path}"
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"{APP_TITLE}/{APP_VERSION}",
+        }
+        data_bytes: bytes | None = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            data_bytes = json.dumps(payload).encode("utf-8")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+
+        req = Request(url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                return json.loads(raw) if raw.strip() else {}
+        except HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")[:260]
+            except Exception:
+                pass
+            raise RuntimeError(f"Mail.tm HTTP {exc.code}: {body or exc.reason}") from exc
+        except URLError as exc:
+            raise ConnectionError(f"Ошибка соединения с Mail.tm: {exc.reason}") from exc
+
+    def get_domains(self) -> list[str]:
+        data = self._request("GET", "/domains")
+        members = data.get("hydra:member", []) if isinstance(data, dict) else []
+        domains = [
+            str(item["domain"])
+            for item in members
+            if isinstance(item, dict) and item.get("isActive") and not item.get("isPrivate") and item.get("domain")
+        ]
+        if not domains:
+            raise RuntimeError("Mail.tm не вернул ни одного активного публичного домена.")
+        return domains
+
+    def create_account(self, local_part: str | None = None, password: str | None = None) -> dict[str, str]:
+        domain = self.get_domains()[0]
+        if not local_part:
+            alphabet = string.ascii_lowercase + string.digits
+            local_part = "tg_" + "".join(secrets.choice(alphabet) for _ in range(10))
+        address = f"{local_part.lower()}@{domain}"
+        if not password:
+            alphabet = string.ascii_letters + string.digits
+            password = "".join(secrets.choice(alphabet) for _ in range(16))
+
+        created = self._request("POST", "/accounts", {"address": address, "password": password})
+        token = self.get_token(address, password)
+        return {
+            "id": str(created.get("id", "")),
+            "address": address,
+            "password": password,
+            "token": token,
+        }
+
+    def get_token(self, address: str, password: str) -> str:
+        data = self._request("POST", "/token", {"address": address, "password": password})
+        token = str(data.get("token", "") or "")
+        if not token:
+            raise RuntimeError("Mail.tm не вернул Bearer token при авторизации.")
+        return token
+
+    def list_messages(self, token: str) -> list[dict[str, Any]]:
+        data = self._request("GET", "/messages", token=token)
+        members = data.get("hydra:member", []) if isinstance(data, dict) else []
+        return [item for item in members if isinstance(item, dict)]
+
+    def get_message(self, token: str, message_id: str) -> dict[str, Any]:
+        return self._request("GET", f"/messages/{message_id}", token=token)
+
+
+def extract_email_verification_code(message: dict[str, Any]) -> str | None:
+    """Extract a 5-6 digit Telegram login-email verification code from a Mail.tm message."""
+    raw_text = message.get("text") or ""
+    raw_html = message.get("html") or ""
+    if isinstance(raw_text, list):
+        raw_text = "\n".join(str(x) for x in raw_text)
+    if isinstance(raw_html, list):
+        raw_html = "\n".join(str(x) for x in raw_html)
+
+    clean_html = html_lib.unescape(re.sub(r"<[^>]+>", " ", str(raw_html)))
+    combined = " ".join(f"{raw_text}\n{clean_html}".split())
+
+    patterns = (
+        r"(?:telegram\s+)?(?:verification|login|security|email)?\s*code\s*[:：-]?\s*(\d{5,6})",
+        r"код(?:\s+подтверждения|\s+для\s+почты|\s+безопасности)?\s*[:：-]?\s*(\d{5,6})",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, combined, flags=re.IGNORECASE)
+        if match:
+            return match.group(1)
+
+    for match in re.finditer(r"\b(\d{5,6})\b", combined):
+        candidate = match.group(1)
+        if candidate not in {"777000"}:
+            return candidate
+    return None
+
+
+async def wait_for_mailtm_code(
+    mail_client: MailTmClient,
+    token: str,
+    timeout_seconds: int = 120,
+    poll_interval: float = 3.0,
+) -> str:
+    """Poll Mail.tm inbox until a message with a Telegram verification code arrives."""
+    deadline = time.monotonic() + max(10, int(timeout_seconds))
+    seen_ids: set[str] = set()
+    while time.monotonic() < deadline:
+        messages = await asyncio.to_thread(mail_client.list_messages, token)
+        for item in messages:
+            msg_id = str(item.get("id") or "")
+            if not msg_id or msg_id in seen_ids:
+                continue
+            seen_ids.add(msg_id)
+            full_msg = await asyncio.to_thread(mail_client.get_message, token, msg_id)
+            code = extract_email_verification_code(full_msg)
+            if code:
+                return code
+        await asyncio.sleep(poll_interval)
+    raise TimeoutError("Код подтверждения не пришёл на почту Mail.tm за отведённое время.")
+
+
+async def bind_or_change_login_email_for_session(
+    session_file: Path,
+    api_id: int,
+    api_hash: str,
+    proxy: dict[str, Any] | None,
+    mail_client: MailTmClient,
+    input_callback: Callable[[str, bool], str],
+    progress_callback: Callable[[str], None] | None = None,
+    wait_seconds: int = 120,
+) -> dict[str, Any]:
+    """Create a Mail.tm mailbox, bind or change Telegram login email, and auto-verify the code."""
+    from telethon import TelegramClient, functions, types
+    from telethon.errors import SessionPasswordNeededError
+
+    def notify(text: str) -> None:
+        if progress_callback is not None:
+            progress_callback(text)
+
+    session_file = session_file.expanduser().resolve()
+    if not session_file.is_file():
+        raise FileNotFoundError(f"Файл сессии не найден: {session_file.name}")
+
+    notify(f"{session_file.name}: создаю почтовый ящик в Mail.tm…")
+    mailbox = await asyncio.to_thread(mail_client.create_account)
+    email_address = mailbox["address"]
+    notify(f"{session_file.name}: создан ящик {email_address}, подключаюсь к Telegram…")
+
+    client = TelegramClient(
+        str(session_file.with_suffix("")),
+        api_id,
+        api_hash,
+        proxy=proxy,
+        timeout=20,
+        request_retries=1,
+        connection_retries=1,
+        retry_delay=1,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise RuntimeError("Сессия не авторизована в Telegram.")
+
+        me = await client.get_me()
+        account_id = str(int(me.id))
+
+        # Check current login email status on the account
+        current_email = ""
+        purpose = types.EmailVerifyPurposeLoginSetup(
+            phone_number=str(getattr(me, "phone", "") or ""),
+            phone_code_hash="",
+        )
+        try:
+            settings_info = await client(functions.account.GetPasswordRequest())
+            current_email = str(getattr(settings_info, "login_email_pattern", "") or "")
+            if current_email:
+                purpose = types.EmailVerifyPurposeLoginChange()
+        except Exception:
+            current_email = ""
+
+        action_label = f"смену почты ({current_email} → {email_address})" if current_email else f"привязку почты {email_address}"
+        notify(f"{session_file.name}: запрашиваю {action_label} в Telegram…")
+
+        try:
+            sent = await client(
+                functions.account.SendVerifyEmailCodeRequest(
+                    purpose=purpose,
+                    email=email_address,
+                )
+            )
+        except SessionPasswordNeededError:
+            password = input_callback(f"Telegram запросил пароль 2FA для {session_file.name}:", True)
+            if not password:
+                raise UserCancelledOperation("Ввод пароля 2FA отменён.")
+            await client.sign_in(password=password)
+            sent = await client(
+                functions.account.SendVerifyEmailCodeRequest(
+                    purpose=purpose,
+                    email=email_address,
+                )
+            )
+
+        notify(f"{session_file.name}: ожидаю код подтверждения на {email_address}…")
+        code = await wait_for_mailtm_code(mail_client, mailbox["token"], timeout_seconds=wait_seconds)
+
+        notify(f"{session_file.name}: код {code} получен, подтверждаю в Telegram…")
+        verify_res = await client(
+            functions.account.VerifyEmailRequest(
+                purpose=purpose,
+                verification=types.EmailVerificationCode(code=code),
+            )
+        )
+        verified_email = str(getattr(verify_res, "email", email_address) or email_address)
+
+        return {
+            "file": session_file.name,
+            "path": str(session_file),
+            "account_id": account_id,
+            "previous_email": current_email,
+            "email": verified_email,
+            "mailtm_password": mailbox["password"],
+            "mailtm_token": mailbox["token"],
+            "mode": "Смена почты" if current_email else "Привязка почты",
+            "status": "Почта подтверждена",
+            "updated_at": int(time.time()),
+        }
+    finally:
+        if client.is_connected():
+            await client.disconnect()
 
 
 def app_dir() -> Path:
@@ -1156,6 +1415,21 @@ class RenatApp:
         self.proxy_editor: tk.Frame | None = None
         self.proxy_canvas_window: int | None = None
         self.next_rotation_allowed_at = int(settings.get("next_rotation_allowed_at", 0) or 0)
+        self.mailtm_wait_seconds_var = tk.StringVar(value=str(settings.get("mailtm_wait_seconds", 120)))
+        self.mailtm_delay_between_var = tk.StringVar(value=str(settings.get("mailtm_delay_between", 3)))
+        self.mailtm_records: dict[str, dict[str, Any]] = {}
+        raw_mail_records = settings.get("mailtm_records", {})
+        if isinstance(raw_mail_records, dict):
+            for k, v in raw_mail_records.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    item = dict(v)
+                    if item.get("password_dpapi"):
+                        item["password"] = unprotect_windows_secret(item.get("password_dpapi"))
+                    self.mailtm_records[k] = item
+        self.mail_status_var = tk.StringVar(value="Готово: выбери сессии и запусти привязку/смену почты через Mail.tm")
+        self.mail_created_count_var = tk.StringVar(value=str(len(self.mailtm_records)))
+        self.mail_success_count_var = tk.StringVar(value=str(sum(1 for r in self.mailtm_records.values() if r.get("status") == "Почта подтверждена")))
+        self.mail_error_count_var = tk.StringVar(value="0")
 
         self.events: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -1263,6 +1537,31 @@ class RenatApp:
     def _card(self, parent: tk.Widget, padding: int = 18) -> tk.Frame:
         return self._frame(parent, "card", padx=padding, pady=padding, highlightthickness=1)
 
+    def _serialize_mailtm_records(self, previous_raw: Any) -> dict[str, dict[str, Any]]:
+        prev_map = previous_raw if isinstance(previous_raw, dict) else {}
+        out: dict[str, dict[str, Any]] = {}
+        for key, rec in self.mailtm_records.items():
+            entry = {
+                "file": str(rec.get("file", Path(key).name)),
+                "account_id": str(rec.get("account_id", "")),
+                "previous_email": str(rec.get("previous_email", "")),
+                "email": str(rec.get("email", "")),
+                "mode": str(rec.get("mode", "")),
+                "status": str(rec.get("status", "")),
+                "updated_at": int(rec.get("updated_at", 0) or 0),
+            }
+            pwd = str(rec.get("password") or rec.get("mailtm_password") or "")
+            enc = protect_windows_secret(pwd)
+            old_entry = prev_map.get(key, {}) if isinstance(prev_map.get(key), dict) else {}
+            if enc is not None:
+                entry["password_dpapi"] = enc
+            elif old_entry.get("password_dpapi"):
+                entry["password_dpapi"] = old_entry["password_dpapi"]
+            elif rec.get("password_dpapi"):
+                entry["password_dpapi"] = rec["password_dpapi"]
+            out[key] = entry
+        return out
+
     def _save_settings(self) -> None:
         # API HASH and proxy passwords are persisted only as Windows DPAPI blobs.
         # One-time codes and 2FA passwords are never persisted.
@@ -1302,6 +1601,9 @@ class RenatApp:
             "proxy_assignments": dict(self.proxy_assignments),
             "default_proxy_profile_id": self.default_proxy_profile_id,
             "next_rotation_allowed_at": int(getattr(self, "next_rotation_allowed_at", 0) or 0),
+            "mailtm_wait_seconds": int(self.mailtm_wait_seconds_var.get().strip() or 120) if self.mailtm_wait_seconds_var.get().strip().isdigit() else 120,
+            "mailtm_delay_between": int(self.mailtm_delay_between_var.get().strip() or 3) if self.mailtm_delay_between_var.get().strip().isdigit() else 3,
+            "mailtm_records": self._serialize_mailtm_records(previous_settings.get("mailtm_records", {})),
         }
         encrypted_hash = protect_windows_secret(self.api_hash_var.get())
         if encrypted_hash is not None:
@@ -1436,7 +1738,7 @@ class RenatApp:
         style.configure("Renat.Treeview", background=p["field"], fieldbackground=p["field"], foreground=p["text"], rowheight=31, borderwidth=0, relief="flat", bordercolor=p["border"], lightcolor=p["border"], darkcolor=p["border"], font=("Segoe UI", 9))
         style.configure("Renat.Treeview.Heading", background=p["card_alt"], foreground=p["accent"], relief="flat", borderwidth=0, padding=(8, 9), font=("Segoe UI", 8, "bold"))
         style.map("Renat.Treeview", background=[("selected", p["select"])], foreground=[("selected", p["text"])])
-        for tree_name in ("tree", "automation_tree", "proxy_tree"):
+        for tree_name in ("tree", "automation_tree", "proxy_tree", "mail_tree"):
             tree = getattr(self, tree_name, None)
             if tree is not None:
                 tree.tag_configure("active", foreground=p["success"])
@@ -1477,6 +1779,7 @@ class RenatApp:
             ("sessions", "▤", "Сессии"),
             ("registration", "◷", "Регистрация"),
             ("automation", "⇄", "Автозамена"),
+            ("mail", "✉", "Почта"),
             ("proxy", "◎", "Прокси"),
             ("history", "▥", "История"),
             ("settings", "⚙", "Настройки"),
@@ -1537,6 +1840,7 @@ class RenatApp:
         self._build_sessions()
         self._build_registration()
         self._build_automation()
+        self._build_mail()
         self._build_history()
         self._build_proxy()
         self._build_settings()
@@ -1906,6 +2210,283 @@ class RenatApp:
         self.automation_enabled_var.set(str(len(active_records)))
         self.automation_due_var.set(str(due_count))
         self.automation_paused_var.set(str(paused_count))
+
+    def _build_mail(self) -> None:
+        page = self._build_page("mail")
+        hero = self._card(page, 18)
+        hero.pack(fill="x", pady=(0, 12))
+        self._label(hero, "MAIL.TM API · АВТОПРИВЯЗКА И СМЕНА ПОЧТЫ", "card_title", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        self._label(
+            hero,
+            "Для каждой выбранной сессии Renat создаёт новый ящик в Mail.tm, авторизуется по Bearer-токену, "
+            "запрашивает в Telegram привязку почты для входа (или смену, если почта уже привязана), "
+            "ловит письмо с кодом и автоматически подтверждает его в сессии.",
+            "card_muted",
+            font=("Segoe UI", 9),
+            wraplength=880,
+            justify="left",
+        ).pack(anchor="w", pady=(6, 12))
+
+        controls = self._frame(hero, "card")
+        controls.pack(fill="x")
+        self.mail_bind_selected_button = self._button(
+            controls, "▶ Запустить для выбранных сессий", self.start_mail_for_selected, "primary"
+        )
+        self.mail_bind_selected_button.pack(side="left")
+        self.mail_bind_all_button = self._button(
+            controls, "Запустить для всех сессий", self.start_mail_for_all, "secondary"
+        )
+        self.mail_bind_all_button.pack(side="left", padx=(8, 0))
+        self.mail_export_button = self._button(
+            controls, "Экспорт почт (TXT)", self.export_mailtm_accounts, "secondary"
+        )
+        self.mail_export_button.pack(side="left", padx=(8, 0))
+        self._button(
+            controls, "Обновить список", self._refresh_mail_page, "secondary"
+        ).pack(side="right")
+
+        params = self._frame(hero, "card")
+        params.pack(fill="x", pady=(12, 0))
+        self._label(params, "Таймаут ожидания письма (сек):", "card_muted", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self._entry(params, self.mailtm_wait_seconds_var, 7).pack(side="left", padx=(6, 16))
+        self._label(params, "Пауза между аккаунтами (сек):", "card_muted", font=("Segoe UI", 8, "bold")).pack(side="left")
+        self._entry(params, self.mailtm_delay_between_var, 7).pack(side="left", padx=(6, 16))
+        self._label(params, textvariable=self.mail_status_var, role="card_muted", font=("Segoe UI", 8)).pack(side="left", padx=(6, 0))
+
+        stats = self._frame(page, "page")
+        stats.pack(fill="x", pady=(0, 12))
+        for col in range(3):
+            stats.grid_columnconfigure(col, weight=1, uniform="mail_stat")
+        self._stat(stats, 0, "ПРИВЯЗАНО ПОЧТ", self.mail_success_count_var, "Успешно подтверждено в Telegram")
+        self._stat(stats, 1, "ВСЕГО ЗАПИСЕЙ MAIL.TM", self.mail_created_count_var, "Сохранено ящиков")
+        self._stat(stats, 2, "ОШИБОК ЗА ПРОГОН", self.mail_error_count_var, "Требуют повтора")
+
+        table_card = self._card(page, 12)
+        table_card.pack(fill="both", expand=True)
+        self._label(table_card, "СЕССИИ И ПРИВЯЗАННЫЕ ЯЩИКИ MAIL.TM", "card_title", font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(0, 8))
+        cols = ("file", "account", "email", "password", "mode", "status", "updated")
+        self.mail_tree = ttk.Treeview(table_card, columns=cols, show="headings", style="Renat.Treeview", selectmode="extended")
+        headings = {
+            "file": "СЕССИЯ",
+            "account": "TELEGRAM ID",
+            "email": "ПОЧТА MAIL.TM",
+            "password": "ПАРОЛЬ ЯЩИКА",
+            "mode": "ОПЕРАЦИЯ",
+            "status": "СТАТУС",
+            "updated": "ОБНОВЛЕНО",
+        }
+        widths = {
+            "file": 160,
+            "account": 105,
+            "email": 220,
+            "password": 145,
+            "mode": 125,
+            "status": 150,
+            "updated": 135,
+        }
+        for col in cols:
+            self.mail_tree.heading(col, text=headings[col])
+            self.mail_tree.column(col, width=widths[col], minwidth=75, anchor="w", stretch=(col in {"file", "email"}))
+        scrollbar = ttk.Scrollbar(table_card, orient="vertical", command=self.mail_tree.yview)
+        self.mail_tree.configure(yscrollcommand=scrollbar.set)
+        self.mail_tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        self.mail_tree.bind("<Double-1>", lambda _e: self._copy_selected_mail_address())
+
+        footer = self._card(page, 10)
+        footer.pack(fill="x", pady=(10, 0))
+        self._label(
+            footer,
+            "Двойной клик по строке копирует адрес почты в буфер обмена. Если в разделе «Сессии» выбраны конкретные аккаунты, кнопка «Запустить для выбранных сессий» обработает именно их (или выделенные строки в этой таблице).",
+            "card_muted",
+            font=("Segoe UI", 8),
+            wraplength=880,
+            justify="left",
+        ).pack(anchor="w")
+        self._refresh_mail_page()
+
+    def _refresh_mail_page(self) -> None:
+        if not hasattr(self, "mail_tree"):
+            return
+        folder = Path(self.session_dir_var.get()).expanduser()
+        try:
+            files = sorted((p for p in folder.glob("*.session") if p.is_file()), key=lambda p: p.name.lower())
+        except OSError:
+            files = []
+
+        for item in self.mail_tree.get_children():
+            self.mail_tree.delete(item)
+
+        success_total = 0
+        for path in files:
+            key = str(path.resolve())
+            sess_rec = self.records.get(key, {})
+            mail_rec = self.mailtm_records.get(key, {})
+            acc_id = str(mail_rec.get("account_id") or sess_rec.get("account_id") or "—")
+            email_val = str(mail_rec.get("email") or "—")
+            pwd_val = str(mail_rec.get("password") or mail_rec.get("mailtm_password") or "—")
+            mode_val = str(mail_rec.get("mode") or "—")
+            status_val = str(mail_rec.get("status") or "Ожидает")
+            updated_val = format_utc(mail_rec.get("updated_at")) if mail_rec.get("updated_at") else "—"
+            tag = "active" if status_val == "Почта подтверждена" else ("problem" if status_val.startswith("Ошибка") else "unknown")
+            if status_val == "Почта подтверждена":
+                success_total += 1
+            self.mail_tree.insert(
+                "",
+                "end",
+                iid=key,
+                values=(path.name, acc_id, email_val, pwd_val, mode_val, status_val, updated_val),
+                tags=(tag,),
+            )
+        self.mail_created_count_var.set(str(len(self.mailtm_records)))
+        self.mail_success_count_var.set(str(success_total))
+
+    def _copy_selected_mail_address(self) -> None:
+        if not hasattr(self, "mail_tree"):
+            return
+        sel = self.mail_tree.selection()
+        if not sel:
+            return
+        rec = self.mailtm_records.get(sel[0], {})
+        email_val = str(rec.get("email") or "")
+        if not email_val:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(email_val)
+        self.mail_status_var.set(f"Скопировано в буфер: {email_val}")
+
+    def _selected_mail_paths(self) -> list[Path]:
+        chosen: list[str] = []
+        if hasattr(self, "mail_tree") and self.mail_tree.selection():
+            chosen = list(self.mail_tree.selection())
+        elif hasattr(self, "tree") and self.tree.selection():
+            chosen = list(self.tree.selection())
+        return [Path(item) for item in chosen if Path(item).is_file()]
+
+    def start_mail_for_selected(self) -> None:
+        files = self._selected_mail_paths()
+        if not files:
+            messagebox.showinfo(APP_TITLE, "Выбери одну или несколько сессий в таблице «Почта» или «Сессии».")
+            return
+        self._start_mail_batch(files)
+
+    def start_mail_for_all(self) -> None:
+        folder = Path(self.session_dir_var.get()).expanduser()
+        try:
+            files = sorted((p for p in folder.glob("*.session") if p.is_file()), key=lambda p: p.name.lower())
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Не удалось прочитать папку сессий: {mask_error(exc)}")
+            return
+        if not files:
+            messagebox.showinfo(APP_TITLE, "В папке нет файлов .session.")
+            return
+        self._start_mail_batch(files)
+
+    def _start_mail_batch(self, files: list[Path]) -> None:
+        if self.busy:
+            messagebox.showinfo(APP_TITLE, "Дождись завершения текущей операции.")
+            return
+        api_text = self.api_id_var.get().strip()
+        api_hash = self.api_hash_var.get().strip()
+        if not api_text.isdigit() or int(api_text) <= 0 or not api_hash:
+            messagebox.showerror(APP_TITLE, "Сначала введи API ID и API HASH в разделе «Настройки».")
+            self.show_page("settings")
+            return
+        try:
+            proxy_by_file = self._proxy_map_for_files(files)
+        except ValueError as exc:
+            messagebox.showerror(APP_TITLE, str(exc))
+            self.show_page("proxy")
+            return
+
+        wait_sec = int(self.mailtm_wait_seconds_var.get().strip() or 120) if self.mailtm_wait_seconds_var.get().strip().isdigit() else 120
+        delay_sec = int(self.mailtm_delay_between_var.get().strip() or 3) if self.mailtm_delay_between_var.get().strip().isdigit() else 3
+
+        self.stop_event.clear()
+        self.mail_error_count_var.set("0")
+        self._set_busy(True)
+        self.mail_status_var.set(f"Запуск обработки Mail.tm для {len(files)} сессий…")
+        self._save_settings()
+
+        self.worker = threading.Thread(
+            target=self._mail_batch_worker_entry,
+            args=(files, int(api_text), api_hash, proxy_by_file, wait_sec, delay_sec),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def _mail_batch_worker_entry(
+        self,
+        files: list[Path],
+        api_id: int,
+        api_hash: str,
+        proxy_by_file: dict[str, dict[str, Any] | None],
+        wait_seconds: int,
+        delay_between: int,
+    ) -> None:
+        async def _run_batch() -> None:
+            mail_client = MailTmClient()
+            ok_count = 0
+            err_count = 0
+            total = len(files)
+            for idx, path in enumerate(files, start=1):
+                if self.stop_event.is_set():
+                    break
+                key = str(path.resolve())
+                self.events.put(("mail_progress", f"[{idx}/{total}] Обрабатываю {path.name}…"))
+                try:
+                    res = await bind_or_change_login_email_for_session(
+                        session_file=path,
+                        api_id=api_id,
+                        api_hash=api_hash,
+                        proxy=proxy_by_file.get(key),
+                        mail_client=mail_client,
+                        input_callback=self._request_auth_input,
+                        progress_callback=lambda msg: self.events.put(("mail_progress", msg)),
+                        wait_seconds=wait_seconds,
+                    )
+                    ok_count += 1
+                    self.events.put(("mail_item_done", key, res))
+                except Exception as exc:
+                    err_count += 1
+                    self.events.put(("mail_item_failed", key, path.name, mask_error(exc)))
+                if idx < total and not self.stop_event.is_set() and delay_between > 0:
+                    await asyncio.sleep(delay_between)
+            self.events.put(("mail_batch_done", ok_count, err_count, total, self.stop_event.is_set()))
+
+        try:
+            asyncio.run(_run_batch())
+        except Exception as exc:
+            self.events.put(("fatal", mask_error(exc)))
+
+    def export_mailtm_accounts(self) -> None:
+        if not self.mailtm_records:
+            messagebox.showinfo(APP_TITLE, "Пока нет сохранённых почт Mail.tm для экспорта.")
+            return
+        default_name = f"renat_mailtm_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        destination = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Экспорт привязанных почт Mail.tm",
+            initialdir=str(app_dir()),
+            initialfile=default_name,
+            defaultextension=".txt",
+            filetypes=[("Текстовый файл", "*.txt")],
+        )
+        if not destination:
+            return
+        lines = []
+        for key, rec in self.mailtm_records.items():
+            pwd = rec.get("password") or rec.get("mailtm_password") or ""
+            lines.append(
+                f"{rec.get('file', Path(key).name)} | ID: {rec.get('account_id', '—')} | "
+                f"{rec.get('email', '—')}:{pwd} | {rec.get('status', '—')}"
+            )
+        try:
+            Path(destination).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            self._log(f"Экспортировано записей Mail.tm: {len(lines)} -> {Path(destination).name}")
+            messagebox.showinfo(APP_TITLE, f"Экспортировано записей: {len(lines)}\nФайл: {destination}")
+        except OSError as exc:
+            messagebox.showerror(APP_TITLE, f"Ошибка сохранения файла: {mask_error(exc)}")
 
     def _build_history(self) -> None:
         page = self._build_page("history")
@@ -2456,6 +3037,7 @@ class RenatApp:
             "sessions": ("Сессии", "Проверка, резервные копии и управление аккаунтами"),
             "registration": ("Регистрация", "Оценка периода регистрации по числовому Telegram ID"),
             "automation": ("Автозамена", "Расписание 24-часового цикла и состояние аккаунтов"),
+            "mail": ("Почта Mail.tm", "Автоматическое создание ящиков, привязка/смена почты и ввод кода в Telegram"),
             "history": ("История", "Локальная история проверок и замен"),
             "proxy": ("Прокси", "Профили SOCKS5 / HTTP и постоянное назначение отдельным сессиям"),
             "settings": ("Настройки", "Telegram API и внешний вид"),
@@ -2465,6 +3047,8 @@ class RenatApp:
         self._update_nav()
         if key == "automation":
             self._refresh_automation_page()
+        elif key == "mail":
+            self._refresh_mail_page()
 
     def _choose_session_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.session_dir_var.get() or str(self.paths["sessions"]))
@@ -3025,6 +3609,10 @@ class RenatApp:
             self.proxy_test_all_button.configure(state="disabled" if busy else "normal")
         if getattr(self, "system_test_button", None) is not None:
             self.system_test_button.configure(state="disabled" if busy else "normal")
+        if getattr(self, "mail_bind_selected_button", None) is not None:
+            self.mail_bind_selected_button.configure(state=state)
+        if getattr(self, "mail_bind_all_button", None) is not None:
+            self.mail_bind_all_button.configure(state=state)
 
     def _on_close(self) -> None:
         if self.closing:
@@ -3253,6 +3841,50 @@ class RenatApp:
                     self._log("Ошибка создания новой сессии: " + event[1])
                     if not self.closing:
                         messagebox.showerror(APP_TITLE, event[1])
+                elif kind == "mail_progress":
+                    msg = event[1]
+                    self.mail_status_var.set(msg)
+                    self.status_var.set(msg)
+                    self._log(msg)
+                elif kind == "mail_item_done":
+                    _, key, res = event
+                    self.mailtm_records[key] = {
+                        "file": res["file"],
+                        "account_id": res["account_id"],
+                        "previous_email": res.get("previous_email", ""),
+                        "email": res["email"],
+                        "password": res["mailtm_password"],
+                        "mode": res["mode"],
+                        "status": res["status"],
+                        "updated_at": res["updated_at"],
+                    }
+                    self._save_settings()
+                    self._refresh_mail_page()
+                    self._log(f"{res['file']}: {res['mode']} завершена -> {res['email']}")
+                elif kind == "mail_item_failed":
+                    _, key, fname, err_text = event
+                    prev = self.mailtm_records.get(key, {})
+                    prev.update({
+                        "file": fname,
+                        "status": f"Ошибка: {err_text[:90]}",
+                        "updated_at": int(time.time()),
+                    })
+                    self.mailtm_records[key] = prev
+                    self.mail_error_count_var.set(str(int(self.mail_error_count_var.get() or 0) + 1))
+                    self._save_settings()
+                    self._refresh_mail_page()
+                    self._log(f"{fname}: ошибка привязки/смены почты — {err_text}")
+                elif kind == "mail_batch_done":
+                    _, ok_count, err_count, total, stopped = event
+                    self._set_busy(False)
+                    self._refresh_mail_page()
+                    suffix = " (остановлено)" if stopped else ""
+                    summary = f"Mail.tm завершён: успешно {ok_count}, ошибок {err_count}, всего {total}{suffix}"
+                    self.mail_status_var.set(summary)
+                    self.status_var.set(summary)
+                    self._log(summary)
+                    if not self.closing:
+                        messagebox.showinfo(APP_TITLE, summary)
         except queue.Empty:
             pass
         self.root.after(150, self._drain_events)
