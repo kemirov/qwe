@@ -107,11 +107,16 @@ class MailTmClient:
 
     def get_domains(self) -> list[str]:
         data = self._request("GET", "/domains")
-        members = data.get("hydra:member", []) if isinstance(data, dict) else []
+        if isinstance(data, list):
+            members = data
+        elif isinstance(data, dict):
+            members = data.get("hydra:member") or data.get("member") or data.get("items") or []
+        else:
+            members = []
         domains = [
             str(item["domain"])
             for item in members
-            if isinstance(item, dict) and item.get("isActive") and not item.get("isPrivate") and item.get("domain")
+            if isinstance(item, dict) and item.get("isActive", True) and not item.get("isPrivate", False) and item.get("domain")
         ]
         if not domains:
             raise RuntimeError("Mail.tm не вернул ни одного активного публичного домена.")
@@ -145,7 +150,12 @@ class MailTmClient:
 
     def list_messages(self, token: str) -> list[dict[str, Any]]:
         data = self._request("GET", "/messages", token=token)
-        members = data.get("hydra:member", []) if isinstance(data, dict) else []
+        if isinstance(data, list):
+            members = data
+        elif isinstance(data, dict):
+            members = data.get("hydra:member") or data.get("member") or data.get("items") or []
+        else:
+            members = []
         return [item for item in members if isinstance(item, dict)]
 
     def get_message(self, token: str, message_id: str) -> dict[str, Any]:
