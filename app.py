@@ -35,7 +35,6 @@ from registration import estimate_registration_date, format_registration_result
 from proxy_manager import create_proxy_profile, profile_to_telethon_proxy, profile_label, resolve_proxy_profile_id, test_proxy_connection
 from export_manager import build_export_rows, write_accounts_csv, write_accounts_txt
 from neon_effects import GlassButton, NeonCursorTrail
-from license_manager import format_remaining_license, get_hwid, verify_license_key
 
 APP_TITLE = "Telegram Session Renat"
 APP_VERSION = "1.13.0"
@@ -347,8 +346,6 @@ def ensure_layout() -> dict[str, Path]:
         "state": base / "logs" / "sessions_state.json",
         "history": base / "logs" / "history.txt",
         "settings": base / "session_renat_settings.json",
-        "license": base / "license.key",
-        "license_state": base / "logs" / ".lic_guard.json",
     }
     for key in ("sessions", "new_sessions", "backups", "logs"):
         paths[key].mkdir(parents=True, exist_ok=True)
@@ -1350,8 +1347,7 @@ async def rotate_existing_session(
 
 
 class RenatApp:
-    def __init__(self, root: tk.Tk, license_info: dict[str, Any] | None = None):
-        self.license_info: dict[str, Any] = license_info or {}
+    def __init__(self, root: tk.Tk):
         self.paths = ensure_layout()
         self.root = root
         self.root.title(f"{APP_TITLE} {APP_VERSION} · Neon Anime Edition")
@@ -2686,53 +2682,10 @@ class RenatApp:
         )
         self.cursor_trail_button.pack(anchor="w", pady=(12, 0))
         self._label(appearance, "Курсорный след: плавный неоновый хвост, доступен в Windows.", "card_muted", font=("Segoe UI", 8)).pack(anchor="w", pady=(5, 0))
-        lic_card = self._card(page, 22)
-        lic_card.pack(fill="x", pady=(0, 14))
-        self._label(lic_card, "ЛИЦЕНЗИЯ И АКТИВАЦИЯ", "card_title", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        hwid_val = str(self.license_info.get("hwid") or get_hwid())
-        exp_val = str(self.license_info.get("expires_str") or "Не определено")
-        rem_val = format_remaining_license(int(self.license_info.get("remaining_seconds", 0)))
-        self.license_status_var = tk.StringVar(
-            value=f"HWID устройства: {hwid_val}   |   Действует до: {exp_val} (осталось: {rem_val})"
-        )
-        self._label(lic_card, self.license_status_var, "card_muted", font=("Segoe UI", 9)).pack(anchor="w", pady=(6, 10))
-        lic_btns = tk.Frame(lic_card, bg=self.c("card_bg"))
-        lic_btns.pack(anchor="w")
-        self._btn(
-            lic_btns,
-            "Скопировать HWID",
-            lambda: (self.root.clipboard_clear(), self.root.clipboard_append(hwid_val), self.status_var.set("HWID скопирован в буфер обмена")),
-            "btn_secondary",
-            padx=12,
-            pady=6,
-        ).pack(side="left", padx=(0, 8))
-        self._btn(
-            lic_btns,
-            "Ввести новый ключ",
-            self._change_license_key,
-            "btn_primary",
-            padx=14,
-            pady=6,
-        ).pack(side="left")
-
         note = self._card(page, 22)
         note.pack(fill="x")
         self._label(note, "О ПРОГРАММЕ", "card_title", font=("Segoe UI", 11, "bold")).pack(anchor="w")
         self._label(note, f"{APP_TITLE} · версия {APP_VERSION}\nRenat умеет проверять и резервировать Telethon-сессии, а также выполнять опциональную автозамену по таймеру. Перед включением требуется явное согласие: по достижении 24 часов телефон и остальные устройства будут отключены, затем будет создана и проверена новая сессия.", "card_muted", font=("Segoe UI", 9), wraplength=780, justify="left").pack(anchor="w", pady=(8, 0))
-
-    def _change_license_key(self) -> None:
-        dialog = LicenseActivationDialog(self.root, self.paths)
-        if dialog.license_info:
-            self.license_info = dialog.license_info
-            hwid_val = str(self.license_info.get("hwid") or get_hwid())
-            exp_val = str(self.license_info.get("expires_str") or "Не определено")
-            rem_val = format_remaining_license(int(self.license_info.get("remaining_seconds", 0)))
-            if hasattr(self, "license_status_var"):
-                self.license_status_var.set(
-                    f"HWID устройства: {hwid_val}   |   Действует до: {exp_val} (осталось: {rem_val})"
-                )
-            self._log(f"Лицензия обновлена, действует до {exp_val}")
-            messagebox.showinfo(APP_TITLE, f"Новый ключ успешно активирован!\nДействует до: {exp_val}")
 
     def _cursor_trail_button_text(self) -> str:
         return "✦ Неоновый след: ВКЛ" if self.cursor_trail_enabled else "✦ Неоновый след: ВЫКЛ"
@@ -3231,24 +3184,6 @@ class RenatApp:
         self._refresh_proxy_account_choices()
 
     def _tick_ages(self) -> None:
-        if not self.closing:
-            try:
-                saved_key = self.paths["license"].read_text(encoding="utf-8").strip() if self.paths["license"].is_file() else ""
-                if not saved_key:
-                    raise ValueError("Файл лицензии license.key отсутствует.")
-                self.license_info = verify_license_key(saved_key, state_file=self.paths["license_state"])
-                if hasattr(self, "license_status_var"):
-                    hwid_val = str(self.license_info.get("hwid") or get_hwid())
-                    exp_val = str(self.license_info.get("expires_str") or "Не определено")
-                    rem_val = format_remaining_license(int(self.license_info.get("remaining_seconds", 0)))
-                    self.license_status_var.set(
-                        f"HWID устройства: {hwid_val}   |   Действует до: {exp_val} (осталось: {rem_val})"
-                    )
-            except ValueError as exc:
-                messagebox.showerror(APP_TITLE, f"Действие лицензии прекращено:\n{exc}")
-                self._on_close()
-                return
-
         matured_now: list[str] = []
         visible_items = set(self.tree.get_children(""))
         for key, record in self.records.items():
@@ -3965,157 +3900,9 @@ class RenatApp:
         self.root.after(150, self._drain_events)
 
 
-class LicenseActivationDialog:
-    """Модальное окно активации при отсутствии или истечении лицензионного ключа."""
-
-    def __init__(self, parent: tk.Tk, paths: dict[str, Path], initial_error: str = "") -> None:
-        self.paths = paths
-        self.hwid = get_hwid()
-        self.license_info: dict[str, Any] | None = None
-
-        self.win = tk.Toplevel(parent)
-        self.win.title(f"{APP_TITLE} · Активация лицензии")
-        self.win.geometry("520x360")
-        self.win.resizable(False, False)
-        self.win.configure(bg="#0C071A")
-        self.win.protocol("WM_DELETE_WINDOW", self._on_cancel)
-
-        box = tk.Frame(self.win, bg="#160B27", padx=22, pady=20, highlightthickness=1, highlightbackground="#54217D")
-        box.pack(fill="both", expand=True, padx=14, pady=14)
-
-        tk.Label(box, text="✦ ТРЕБУЕТСЯ ЛИЦЕНЗИОННЫЙ КЛЮЧ", bg="#160B27", fg="#D64BFF", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-        tk.Label(
-            box,
-            text="Скопируй свой HWID и отправь продавцу для получения ключа на выбранный срок.",
-            bg="#160B27",
-            fg="#C3A8DD",
-            font=("Segoe UI", 9),
-            wraplength=440,
-            justify="left",
-        ).pack(anchor="w", pady=(6, 12))
-
-        tk.Label(box, text="Твой HWID устройства:", bg="#160B27", fg="#FFFFFF", font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        hwid_row = tk.Frame(box, bg="#160B27")
-        hwid_row.pack(fill="x", pady=(4, 12))
-        hwid_var = tk.StringVar(value=self.hwid)
-        tk.Entry(
-            hwid_row,
-            textvariable=hwid_var,
-            state="readonly",
-            readonlybackground="#0D0719",
-            fg="#43E6B5",
-            relief="flat",
-            font=("Consolas", 11, "bold"),
-        ).pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
-        tk.Button(
-            hwid_row,
-            text="Копировать HWID",
-            command=self._copy_hwid,
-            bg="#241139",
-            fg="#FFFFFF",
-            relief="flat",
-            cursor="hand2",
-            padx=10,
-            pady=6,
-        ).pack(side="right")
-
-        tk.Label(box, text="Вставь лицензионный ключ:", bg="#160B27", fg="#FFFFFF", font=("Segoe UI", 8, "bold")).pack(anchor="w")
-        self.key_var = tk.StringVar()
-        tk.Entry(
-            box,
-            textvariable=self.key_var,
-            bg="#0D0719",
-            fg="#FFFFFF",
-            insertbackground="#FFFFFF",
-            relief="flat",
-            font=("Consolas", 10),
-        ).pack(fill="x", pady=(4, 8), ipady=6)
-
-        self.err_var = tk.StringVar(value=initial_error)
-        tk.Label(
-            box,
-            textvariable=self.err_var,
-            bg="#160B27",
-            fg="#FF5C9A",
-            font=("Segoe UI", 8),
-            wraplength=440,
-            justify="left",
-        ).pack(anchor="w", pady=(0, 10))
-
-        btn_row = tk.Frame(box, bg="#160B27")
-        btn_row.pack(fill="x", side="bottom")
-        tk.Button(
-            btn_row,
-            text="Активировать",
-            command=self._activate,
-            bg="#B53CFF",
-            fg="#FFFFFF",
-            font=("Segoe UI", 9, "bold"),
-            relief="flat",
-            cursor="hand2",
-            padx=16,
-            pady=7,
-        ).pack(side="left")
-        tk.Button(
-            btn_row,
-            text="Выход",
-            command=self._on_cancel,
-            bg="#241139",
-            fg="#FFFFFF",
-            font=("Segoe UI", 9),
-            relief="flat",
-            cursor="hand2",
-            padx=14,
-            pady=7,
-        ).pack(side="right")
-
-        self.win.grab_set()
-        self.win.wait_window()
-
-    def _copy_hwid(self) -> None:
-        self.win.clipboard_clear()
-        self.win.clipboard_append(self.hwid)
-        messagebox.showinfo(APP_TITLE, "HWID скопирован в буфер обмена!", parent=self.win)
-
-    def _activate(self) -> None:
-        key = self.key_var.get().strip()
-        try:
-            info = verify_license_key(key, expected_hwid=self.hwid, state_file=self.paths["license_state"])
-            self.paths["license"].write_text(key, encoding="utf-8")
-            self.license_info = info
-            self.win.destroy()
-        except ValueError as exc:
-            self.err_var.set(str(exc))
-
-    def _on_cancel(self) -> None:
-        self.license_info = None
-        self.win.destroy()
-
-
-def ensure_valid_license(root: tk.Tk) -> dict[str, Any] | None:
-    paths = ensure_layout()
-    hwid = get_hwid()
-    initial_error = ""
-    if paths["license"].is_file():
-        saved_key = paths["license"].read_text(encoding="utf-8").strip()
-        try:
-            return verify_license_key(saved_key, expected_hwid=hwid, state_file=paths["license_state"])
-        except ValueError as exc:
-            initial_error = str(exc)
-
-    dialog = LicenseActivationDialog(root, paths, initial_error=initial_error)
-    return dialog.license_info
-
-
 def main() -> None:
     root = tk.Tk()
-    root.withdraw()
-    license_info = ensure_valid_license(root)
-    if not license_info:
-        root.destroy()
-        return
-    root.deiconify()
-    RenatApp(root, license_info=license_info)
+    RenatApp(root)
     root.mainloop()
 
 
